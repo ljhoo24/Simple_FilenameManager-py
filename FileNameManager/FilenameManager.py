@@ -253,16 +253,28 @@ class FilenameManager:
             if not target or target == name:
                 return
         base, ext = os.path.splitext(target)
+        original_stem = os.path.join(root, os.path.splitext(name)[0])
+        bare_sheet = any(not with_ext for _, with_ext, _ in sheets)
         i = 0
         while True:
             stem = f"{base}_{i}" if i else base
             # Collecting different video formats under one stem would make
             # a bare <stem>_index.jpg ambiguous. Keep the stem unique.
-            if sheets and any(
+            if bare_sheet and any(
                 os.path.normcase(os.path.join(dest, stem + other)) in taken
                 or os.path.lexists(os.path.join(dest, stem + other))
                 for other in FilenameManager.VIDEO_EXTENSIONS if other != ext.lower()
             ):
+                i += 1
+                continue
+            # The video arriving second may not have any sheets of its own.
+            if (not bare_sheet and ext.lower() in FilenameManager.VIDEO_EXTENSIONS
+                    and os.path.normcase(os.path.join(dest, stem)) != os.path.normcase(original_stem)
+                    and any(
+                        os.path.normcase(os.path.join(dest, stem + "_index" + suffix)) in taken
+                        or os.path.lexists(os.path.join(dest, stem + "_index" + suffix))
+                        for suffix in FilenameManager.SHEET_EXTENSIONS
+                    )):
                 i += 1
                 continue
             pairs = [(name, stem + ext)] + [
