@@ -1,4 +1,6 @@
+import json
 import os
+import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -76,6 +78,7 @@ class App:
         self.operation = tk.StringVar(value=next(iter(OPERATIONS)))
         self.field_vars = {}
         self.plan = []
+        self.history = []
 
         self._build_ui()
         self._on_operation_change()
@@ -133,6 +136,10 @@ class App:
             button_frame, text="적용", command=self._apply, state="disabled"
         )
         self.apply_button.pack(side="left", padx=(8, 0))
+        self.export_button = ttk.Button(
+            button_frame, text="이동 이력 저장…", command=self._export_history, state="disabled"
+        )
+        self.export_button.pack(side="left", padx=(8, 0))
         self.status = ttk.Label(button_frame, text="폴더를 선택하고 미리보기를 누르세요.")
         self.status.pack(side="left", padx=(16, 0))
 
@@ -159,7 +166,10 @@ class App:
     @staticmethod
     def _display_path(path, base):
         """대상 폴더 안이면 상대 경로, 밖(출력 폴더 등)이면 전체 경로로 표시."""
-        rel = os.path.relpath(path, base)
+        try:
+            rel = os.path.relpath(path, base)
+        except ValueError:  # 다른 드라이브의 출력 폴더
+            return path
         return path if rel.startswith("..") else rel
 
     def _center_window(self, width, height):
@@ -286,7 +296,9 @@ class App:
         if not ok:
             return
 
-        done, errors = FilenameManager.apply(self.plan)
+        done, errors = FilenameManager.apply(self.plan, self.history)
+        if self.history:
+            self.export_button.config(state="normal", text=f"이동 이력 저장 ({len(self.history)})…")
         self._invalidate_plan()
 
         if errors:
@@ -299,6 +311,37 @@ class App:
         else:
             messagebox.showinfo("완료", f"{done}건 적용 완료")
         self.status.config(text=f"적용 완료: 성공 {done}건, 실패 {len(errors)}건")
+
+    def _export_history(self):
+        if not self.history:
+            return
+        path = filedialog.asksaveasfilename(
+            title="이동 이력 저장 (VideoPlayer용)", initialfile="moves.jsonl",
+            defaultextension=".jsonl", filetypes=[("JSON Lines", "*.jsonl")],
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".jsonl"):
+            messagebox.showwarning("저장 형식", ".jsonl 파일을 선택하세요.")
+            return
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=os.path.dirname(path), delete=False
+            ) as output:
+                temporary = output.name
+                for change in self.history:
+                    output.write(json.dumps(change, ensure_ascii=False) + "\n")
+            os.replace(temporary, path)
+        except OSError as error:
+            if temporary:
+                try:
+                    os.remove(temporary)
+                except OSError:
+                    pass
+            messagebox.showerror("이력 저장 실패", str(error))
+            return
+        self.status.config(text=f"이동 이력 {len(self.history)}건을 저장했습니다.")
 
 
 if __name__ == "__main__":

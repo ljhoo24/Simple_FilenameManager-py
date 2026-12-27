@@ -16,6 +16,11 @@ class FilenameManager:
     """
 
     TRASH_EXTENSIONS = (".txt", ".url")
+    VIDEO_EXTENSIONS = {
+        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv", ".webm",
+        ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".3gp", ".ogv",
+    }
+    SHEET_EXTENSIONS = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
 
     # ---------- 계획(plan) ----------
 
@@ -77,8 +82,9 @@ class FilenameManager:
             return changes
         taken = set()
         for root, dirs, files in os.walk(folder_path, topdown=False):
-            for name in files:
-                FilenameManager._plan_rename(root, name, name.replace(old, new), changes, taken)
+            for name, sheets in FilenameManager._groups(files):
+                FilenameManager._plan_group(root, name, sheets, root, name.replace(old, new),
+                                            "rename", changes, taken)
             for name in dirs:
                 FilenameManager._plan_rename(root, name, name.replace(old, new), changes, taken)
         return changes
@@ -91,8 +97,9 @@ class FilenameManager:
             return changes
         taken = set()
         for root, dirs, files in os.walk(folder_path, topdown=False):
-            for name in files:
-                FilenameManager._plan_rename(root, name, name.upper(), changes, taken)
+            for name, sheets in FilenameManager._groups(files):
+                FilenameManager._plan_group(root, name, sheets, root, name.upper(),
+                                            "rename", changes, taken)
             for name in dirs:
                 FilenameManager._plan_rename(root, name, name.upper(), changes, taken)
         return changes
@@ -105,13 +112,14 @@ class FilenameManager:
             return changes
         taken = set()
         for root, _dirs, files in os.walk(folder_path):
-            for name in files:
+            for name, sheets in FilenameManager._groups(files):
                 match = re.search(r"\b\d{7}\b", name)
                 if not match:
                     continue
                 extension = os.path.splitext(name)[1]
                 new_name = f"{prefix}{match.group()}{extension}"
-                FilenameManager._plan_rename(root, name, new_name, changes, taken)
+                FilenameManager._plan_group(root, name, sheets, root, new_name,
+                                            "rename", changes, taken)
         return changes
 
     @staticmethod
@@ -124,12 +132,11 @@ class FilenameManager:
         for root, dirs, files in os.walk(folder_path, topdown=False):
             if os.path.normcase(root) == os.path.normcase(folder_path):
                 continue
-            if len(files) == 1 and not dirs:
-                src = os.path.join(root, files[0])
-                dst = os.path.join(os.path.dirname(root), files[0])
-                dst = FilenameManager._avoid_collision(dst, taken)
-                taken.add(os.path.normcase(dst))
-                changes.append({"type": "move", "src": src, "dst": dst})
+            groups = FilenameManager._groups(files)
+            if len(groups) == 1 and not dirs:
+                name, sheets = groups[0]
+                FilenameManager._plan_group(root, name, sheets, os.path.dirname(root),
+                                            name, "move", changes, taken)
                 changes.append({"type": "rmdir", "src": root})
         return changes
 
@@ -146,11 +153,9 @@ class FilenameManager:
             # 이미 출력 폴더 바로 안에 있는 파일은 옮길 필요 없음
             if os.path.normcase(os.path.abspath(root)) == dest_norm:
                 continue
-            for name in files:
-                src = os.path.join(root, name)
-                dst = FilenameManager._avoid_collision(os.path.join(dest_folder, name), taken)
-                taken.add(os.path.normcase(dst))
-                changes.append({"type": "move", "src": src, "dst": dst})
+            for name, sheets in FilenameManager._groups(files):
+                FilenameManager._plan_group(root, name, sheets, dest_folder, name,
+                                            "move", changes, taken)
         moved = {os.path.normcase(os.path.abspath(c["src"])) for c in changes}
         FilenameManager._plan_removable_dirs(folder_path, moved, dest_norm, changes)
         return changes
@@ -167,10 +172,11 @@ class FilenameManager:
     # ---------- 적용(apply) ----------
 
     @staticmethod
-    def apply(changes):
+    def apply(changes, history=None):
         """계획된 변경 목록을 순서대로 적용. (성공 건수, 오류 목록) 반환."""
         done = 0
         errors = []
+        failed = set()
         for change in changes:
             try:
                 kind = change["type"]
@@ -181,18 +187,101 @@ class FilenameManager:
                         # 읽기 전용 파일이면 속성 해제 후 재시도
                         os.chmod(change["src"], stat.S_IWRITE)
                         os.remove(change["src"])
-                elif kind == "rename":
-                    os.rename(change["src"], change["dst"])
-                elif kind == "move":
-                    shutil.move(change["src"], change["dst"])
+                elif kind in ("rename", "move"):
+                    src, dst = change["src"], change["dst"]
+                    if change.get("video") in failed:
+                        raise OSError("영상 이동 실패로 연관 파일을 건너뛰었습니다.")
+                    is_folder = os.path.isdir(src)
+                    if os.path.normcase(src) != os.path.normcase(dst) and os.path.lexists(dst):
+                        raise FileExistsError(f"미리보기 후 대상이 생겼습니다: {dst}")
+                    if kind == "rename":
+                        os.rename(src, dst)
+                    else:
+                        dst = shutil.move(src, dst)
+                    if history is not None:
+                        history.append({
+                            "src": os.path.abspath(src), "dst": os.path.abspath(dst),
+                            "kind": "directory" if is_folder else "file",
+                        })
                 elif kind == "rmdir":
                     os.rmdir(change["src"])
                 done += 1
             except OSError as exc:
+                failed.add(change["src"])
                 errors.append(f"{change['src']}: {exc}")
         return done, errors
 
     # ---------- 내부 도우미 ----------
+
+    @classmethod
+    def _groups(cls, files):
+        """영상명과 명확히 연결되는 시트 및 시간표만 영상에 묶는다."""
+        names = {os.path.normcase(f): f for f in files}
+        stems = {}
+        for name in files:
+            stem, ext = os.path.splitext(name)
+            if ext.lower() in cls.VIDEO_EXTENSIONS:
+                stems.setdefault(os.path.normcase(stem), []).append(name)
+        sheets = {}
+        paired = set()
+        for stem, videos in stems.items():
+            for video in videos:
+                # foo.mp4_index.jpg always names a particular video. foo_index.jpg
+                # is ambiguous if both foo.mp4 and foo.mkv are present.
+                prefixes = [(os.path.normcase(video), True)]
+                if len(videos) == 1:
+                    prefixes.append((stem, False))
+                for prefix, with_ext in prefixes:
+                    for ext in cls.SHEET_EXTENSIONS:
+                        key = prefix + "_index" + ext
+                        if key not in names or names[key] in paired:
+                            continue
+                        for companion in (key, key + ".json"):
+                            if companion in names:
+                                original = names[companion]
+                                paired.add(original)
+                                sheets.setdefault(video, []).append(
+                                    (original, with_ext, original[len(prefix):])
+                                )
+        return [(name, sheets.get(name, [])) for name in files if name not in paired]
+
+    @staticmethod
+    def _plan_group(root, name, sheets, dest, target, operation, changes, taken):
+        """대상 경로 중 하나라도 겹치면 영상과 시트에 같은 번호를 붙인다."""
+        if operation == "rename":
+            target = target.strip()
+            if not target or target == name:
+                return
+        base, ext = os.path.splitext(target)
+        i = 0
+        while True:
+            stem = f"{base}_{i}" if i else base
+            # Collecting different video formats under one stem would make
+            # a bare <stem>_index.jpg ambiguous. Keep the stem unique.
+            if sheets and any(
+                os.path.normcase(os.path.join(dest, stem + other)) in taken
+                or os.path.lexists(os.path.join(dest, stem + other))
+                for other in FilenameManager.VIDEO_EXTENSIONS if other != ext.lower()
+            ):
+                i += 1
+                continue
+            pairs = [(name, stem + ext)] + [
+                (original, stem + (ext if with_ext else "") + suffix)
+                for original, with_ext, suffix in sheets
+            ]
+            paths = [(os.path.join(root, old), os.path.join(dest, new)) for old, new in pairs]
+            if all(os.path.normcase(dst) not in taken and (
+                os.path.normcase(src) == os.path.normcase(dst) or not os.path.lexists(dst)
+            ) for src, dst in paths):
+                break
+            i += 1
+        for src, dst in paths:
+            taken.add(os.path.normcase(dst))
+            if src != dst:
+                change = {"type": operation, "src": src, "dst": dst}
+                if src != paths[0][0]:
+                    change["video"] = paths[0][0]
+                changes.append(change)
 
     @staticmethod
     def _plan_rename(root, old_name, new_name, changes, taken):
